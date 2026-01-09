@@ -18,15 +18,30 @@ export default function LoginScreen() {
     setError(null);
     setMessage(null);
     setSecondaryMessage(null);
-    const res = await login({ email, password });
-    if (res.error) {
-      const fieldMessages = res.errors
-        ? Object.values(res.errors).flat()
-        : [];
-      setError(fieldMessages.join('\n') || res.message || 'Login failed');
-    } else {
-      setMessage('Logged in successfully');
-      router.back();
+    
+    try {
+      const res = await login({ email, password });
+      
+      if (res.error) {
+        const fieldMessages = res.errors
+          ? Object.values(res.errors).flat()
+          : [];
+        setError(fieldMessages.join('\n') || res.message || 'Login failed');
+      } else {
+        setMessage('Logged in successfully');
+        // Small delay to allow the UI to update before navigation
+        setTimeout(() => {
+          // Navigate to the home screen
+          router.replace({
+            pathname: '/(tabs)',
+            // @ts-ignore - This is a workaround for a known issue with expo-router
+            params: { _t: Date.now() } // Force re-render
+          });
+        }, 100);
+      }
+    } catch (err) {
+      console.error('Login error:', err);
+      setError('An error occurred during login. Please try again.');
     }
   };
 

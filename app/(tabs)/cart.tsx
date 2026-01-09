@@ -1,26 +1,132 @@
-import { View, Text, StyleSheet, FlatList, Pressable } from 'react-native';
-import { useEffect, useState } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { 
+  View, 
+  Text, 
+  StyleSheet, 
+  TouchableOpacity, 
+  Image, 
+  Linking, 
+  ActivityIndicator,
+  FlatList,
+  Pressable,
+  ScrollView,
+  Alert
+} from 'react-native';
 import { useRouter } from 'expo-router';
-import {
-  getCheckoutUrl,
-  refreshCart,
-  calculateTaxes,
-  TaxTotals,
-} from '@/lib/api';
-import { useCart } from '@/context/CartContext';
+import { Ionicons } from '@expo/vector-icons';
+import { useCart, CartItem } from '@/context/CartContext';
+import { checkoutCart, calculateTaxes } from '@/lib/api';
+import * as SecureStore from 'expo-secure-store';
+
+// Helper function to format price
+const formatPrice = (price: number | string) => {
+  if (price === null || price === undefined) return 'R0.00';
+  if (typeof price === 'string') {
+    // If it's already a string, ensure it has the R prefix
+    return price.startsWith('R') ? price : `R${price}`;
+  }
+  // For numbers, format with 2 decimal places and R prefix
+  return `R${price.toFixed(2)}`;
+};
+
+// Extend CartItem but allow price to be string or number and make price_formatted optional
+interface CartScreenItem extends Omit<CartItem, 'price' | 'price_formatted'> {
+  price: number | string;
+  price_formatted?: string;
+  subtotal: number;
+  subtotal_formatted?: string;
+}
+
+interface TaxTotals {
+  total: number;
+  total_formatted: string;
+  tax_amount: number;
+  tax_amount_formatted: string;
+}
 
 export default function CartScreen() {
   const router = useRouter();
-  const { items, updateQuantity, removeItem } = useCart();
-  const [taxTotals, setTaxTotals] = useState<TaxTotals | null>(null);
+  const {
+    items: cartItems = [],
+    cartId,
+    isLoading,
+    error,
+    authToken,
+    setAuthToken,
+    updateQuantity,
+    removeItem,
+    fetchCart
+  } = useCart();
+  
+  const [toast, setToast] = useState<string | null>(null);
+  const [isCheckingOut, setIsCheckingOut] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [calculatingTax, setCalculatingTax] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [taxTotals, setTaxTotals] = useState<TaxTotals | null>(null);
 
-  const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  // Calculate subtotal and totals
+  const { subtotal, total } = useMemo(() => {
+    if (!cartItems || cartItems.length === 0) {
+      return { subtotal: 0, total: 0 };
+    }
+    
+    const subtotalValue = cartItems.reduce((sum: number, item: CartItem) => {
+      let price = 0;
+      if (item.price !== null && item.price !== undefined) {
+        if (typeof item.price === 'string') {
+          // Handle string price (with or without currency symbol)
+          const numericValue = String(item.price).replace(/[^0-9.-]+/g, '');
+          price = parseFloat(numericValue) || 0;
+        } else if (typeof item.price === 'number') {
+          price = item.price;
+        }
+      }
+      return sum + (price * (item.quantity || 1));
+    }, 0);
+    
+    // For now, total is the same as subtotal
+    // Add tax and shipping calculation here if needed
+    return {
+      subtotal: subtotalValue,
+      total: subtotalValue
+    };
+  }, [cartItems]);
 
+  // Load cart when component mounts or cartId changes
+  useEffect(() => {
+    const loadCart = async () => {
+      if (cartId) {
+        try {
+          await fetchCart();
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : 'Failed to load cart';
+          setToast(errorMessage);
+        }
+      }
+    };
+
+    loadCart();
+  }, [cartId]);
+
+  // Handle pull-to-refresh
+  const onRefresh = async () => {
+    if (!cartId) return;
+    
+    setRefreshing(true);
+    try {
+      await fetchCart();
+      setToast('Cart refreshed');
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Failed to refresh cart';
+      setToast(errorMessage);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  // Using subtotal from useMemo above
   const getCurrencySymbol = () => {
-    const fromItem = items[0]?.price_formatted;
+    const fromItem = cartItems[0]?.price_formatted;
     const formatted = fromItem || taxTotals?.total_formatted || taxTotals?.tax_amount_formatted;
     if (formatted) {
       const match = formatted.match(/^[^0-9-]+/);
@@ -44,43 +150,91 @@ export default function CartScreen() {
   };
 
   const handleCheckout = async () => {
+    console.log('🔍 [Checkout] Auth token state:', authToken ? 'Available' : 'Not available');
+    
+    if (!cartId) {
+      console.warn('❌ [Checkout] No cart ID found');
+      setToast('No items in cart');
+      return;
+    }
+
+    setIsCheckingOut(true);
     try {
-      const url = await getCheckoutUrl();
-      router.push({ pathname: '/checkout', params: { url } });
-    } catch {
-      // Silent failure for now; could add toast/error display later
+      // Get the latest auth token
+      const currentToken = authToken || (await SecureStore.getItemAsync('auth_token'));
+      if (!currentToken) {
+        setToast('Please log in to continue with checkout');
+        // If not authenticated, navigate to login
+        router.replace('/auth/login');
+        return;
+      }
+
+      const result = await checkoutCart(cartId, currentToken);
+      
+      if (result.redirect_url) {
+        console.log('Redirecting to:', result.redirect_url);
+        // Open the redirect URL in the browser
+        await Linking.openURL(result.redirect_url);
+      } else if (result.html) {
+        console.log('Displaying checkout form in WebView');
+        // Navigate to the WebView screen with the HTML content
+        router.push({
+          pathname: '/checkout-webview',
+          params: { 
+            html: result.html,
+            title: 'Checkout',
+            baseUrl: 'https://redmarket-on.com'
+          }
+        });
+      } else {
+        console.log('Checkout successful, but no redirect or HTML received');
+        setToast('Checkout initiated. Please check your email for further instructions.');
+      }
+    } catch (error) {
+      console.error('Checkout error:', error);
+      const errorMessage = error instanceof Error ? error.message : 'Failed to process checkout';
+      setToast(errorMessage);
+    } finally {
+      setIsCheckingOut(false);
     }
   };
 
   const handleChangeQuantity = async (itemId: number, delta: number) => {
-    const current = items.find((x) => x.id === itemId);
+    const current = cartItems.find((item: CartItem) => item.id === itemId);
     if (!current) return;
 
     const nextQty = current.quantity + delta;
     if (nextQty < 1) return;
 
-    updateQuantity(current.id, nextQty);
+    try {
+      await updateQuantity(itemId, nextQty);
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Failed to update quantity';
+      setToast(errorMessage);
+    }
   };
 
   const handleRemoveItem = async (itemId: number) => {
-    const current = items.find((x) => x.id === itemId);
+    const current = cartItems.find((item: CartItem) => item.id === itemId);
     if (!current) return;
 
-    removeItem(current.id);
+    try {
+      await removeItem(current.id);
+      setToast('Item removed from cart');
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Failed to remove item';
+      setToast(errorMessage);
+    }
   };
 
   const handleRefreshCart = async () => {
-    if (refreshing || items.length === 0) return;
+    if (refreshing || cartItems.length === 0) return;
 
     setRefreshing(true);
     try {
-      const products = items.map((item) => ({
-        product_id: item.id,
-        quantity: item.quantity,
-      }));
-
-      await refreshCart(products);
-      // For now, we trust local CartContext state; you can extend this
+      // Since we're using the context's fetchCart, we don't need to map items
+      await fetchCart();
+      setToast('Cart refreshed');
       // later to reconcile with backend response if needed.
     } finally {
       setRefreshing(false);
@@ -88,12 +242,12 @@ export default function CartScreen() {
   };
 
   const handleCalculateTaxes = async () => {
-    if (calculatingTax || items.length === 0) return;
+    if (calculatingTax || cartItems.length === 0) return;
 
     setCalculatingTax(true);
     try {
-      const products = items.map((item) => ({
-        id: Number(item.id),
+      const products = cartItems.map((item: CartItem) => ({
+        id: item.productId,  // Use productId instead of id to match the API expectation
         quantity: item.quantity,
       }));
 
@@ -114,19 +268,19 @@ export default function CartScreen() {
   };
 
   useEffect(() => {
-    if (items.length > 0 && !taxTotals && !calculatingTax) {
+    if (cartItems.length > 0 && !taxTotals && !calculatingTax) {
       void handleCalculateTaxes();
     }
-  }, [items.length, taxTotals, calculatingTax]);
+  }, [cartItems.length, taxTotals, calculatingTax]);
 
   return (
     <View style={styles.container}>
       <View style={styles.header}>
         <Text style={styles.title}>Cart</Text>
-        <Text style={styles.subtitle}>{items.length} items</Text>
+        <Text style={styles.subtitle}>{cartItems.length} items</Text>
       </View>
 
-      {items.length === 0 ? (
+      {cartItems.length === 0 ? (
         <View style={styles.emptyState}>
           <Text style={styles.emptyTitle}>Your cart is empty</Text>
           <Text style={styles.emptySubtitle}>
@@ -135,16 +289,16 @@ export default function CartScreen() {
         </View>
       ) : (
         <FlatList
-          data={items}
+          data={cartItems}
           keyExtractor={(item) => String(item.id)}
           contentContainerStyle={styles.listContent}
           renderItem={({ item }) => (
             <View style={styles.itemRow}>
               <View style={styles.itemInfo}>
                 <Text style={styles.itemTitle} numberOfLines={2}>
-                  {item.title}
+                  {item.name}
                 </Text>
-                <Text style={styles.itemUnitPrice}>{formatAmount(item.price)} each</Text>
+                <Text style={styles.itemUnitPrice}>{formatPrice(item.price)} each</Text>
                 <View style={styles.qtyRow}>
                   <Pressable
                     style={styles.qtyButton}
