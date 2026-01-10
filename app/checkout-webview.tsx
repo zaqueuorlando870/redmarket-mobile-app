@@ -12,7 +12,7 @@ export default function CheckoutWebView() {
   if (!html) {
     return (
       <View style={styles.container}>
-        <ActivityIndicator size="large" color="#0000ff" />
+        <ActivityIndicator size="large" color="#e60000" />
       </View>
     );
   }
@@ -31,7 +31,7 @@ export default function CheckoutWebView() {
         startInLoadingState={true}
         renderLoading={() => (
           <View style={styles.loadingContainer}>
-            <ActivityIndicator size="large" color="#0000ff" />
+            <ActivityIndicator size="large" color="#e60000" />
           </View>
         )}
         javaScriptEnabled={true}
